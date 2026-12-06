@@ -1,5 +1,5 @@
 // Fluxo: funciona sem internet para trilha salva, revisão e pronúncia. A professora (API) precisa de internet.
-const V = 'fluxo-cc379240', FONTS = 'fluxo-fonts';
+const V = 'fluxo-8256e29d', FONTS = 'fluxo-fonts';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(V).then(c => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener('activate', e => {

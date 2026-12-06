@@ -627,6 +627,9 @@ function persistLocal(){ try { localStorage.setItem(KEY, JSON.stringify(S)); } c
 function save(){ S.updatedAt = Date.now(); persistLocal(); Sync.schedule(); }
 const getKey = () => { try { return localStorage.getItem('fluxo.apikey') || ''; } catch { return ''; } };
 const getWs = () => { try { return localStorage.getItem('fluxo.ws') || ''; } catch { return ''; } };
+const getGModel = () => { try { return localStorage.getItem('fluxo.gmodel') || ''; } catch { return ''; } };
+const setGModel = k => { try { k ? localStorage.setItem('fluxo.gmodel', k) : localStorage.removeItem('fluxo.gmodel'); } catch {} };
+const keyProvider = (k = getKey()) => /^sk-ant-/.test(k) ? 'anthropic' : 'google';
 const setWs = k => { try { k ? localStorage.setItem('fluxo.ws', k) : localStorage.removeItem('fluxo.ws'); } catch {} };
 const setKey = k => { try { k ? localStorage.setItem('fluxo.apikey', k) : localStorage.removeItem('fluxo.apikey'); } catch {} };
 
@@ -834,7 +837,50 @@ function looseJSON(t){
   const a = t.indexOf('{'), b = t.lastIndexOf('}'); if (a >= 0 && b > a) { try { return JSON.parse(t.slice(a, b+1)); } catch {} }
   throw {code:'invalid_json'};
 }
-async function keyCall(prompt, {tier, images, signal}){
+/* Google Gemini (plano gratuito do AI Studio): troca de modelo quando um bate o limite gratuito */
+const GEMINI_CHAIN = {quick:['gemini-3.5-flash-lite','gemini-3.8-flash','gemini-4-hydrogen'], default:['gemini-3.8-flash','gemini-4-hydrogen','gemini-3.5-flash-lite']};
+const geminiOk = {};
+async function geminiCall(prompt, {tier, images, signal}){
+  const parts = [];
+  for (const img of (images||[])) parts.push({inline_data:{mime_type: img.type || 'image/jpeg', data: await blobToB64(img)}});
+  parts.push({text: prompt + '\n\nResponda somente com o objeto JSON.'});
+  const t = tier === 'quick' ? 'quick' : 'default';
+  let chain = GEMINI_CHAIN[t].slice();
+  if (geminiOk[t]) chain = [geminiOk[t], ...chain.filter(m => m !== geminiOk[t])];
+  const custom = getGModel(); if (custom) chain = [custom, ...chain.filter(m => m !== custom)];
+  let last = {code:'upstream_error'};
+  for (const model of chain) {
+    let r;
+    try {
+      r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {method:'POST', signal,
+        headers:{'content-type':'application/json','x-goog-api-key':getKey()},
+        body: JSON.stringify({contents:[{role:'user', parts}], generationConfig:{responseMimeType:'application/json', maxOutputTokens:16384}})});
+    } catch (e) { throw {code: e && e.name === 'AbortError' ? 'cancelled' : (navigator.onLine === false ? 'offline' : 'network')}; }
+    if (!r.ok) {
+      let msg = '', status = ''; try { const j = await r.json(); msg = (j.error && j.error.message) || ''; status = (j.error && j.error.status) || ''; } catch {}
+      const m = msg.toLowerCase();
+      if (r.status === 400 && /api key|api_key/.test(m)) throw {code:'bad_key'};
+      if (r.status === 401 || (r.status === 403 && !/location|region|country/.test(m))) throw {code:'bad_key'};
+      if (/location|region|country/.test(m)) throw {code:'region'};
+      if (r.status === 429 || status === 'RESOURCE_EXHAUSTED') { last = {code:'quota'}; continue; }
+      if (r.status === 404 || r.status === 503 || r.status === 500 || /not found|not supported/.test(m)) { last = {code: r.status === 503 ? 'overloaded' : 'upstream_error'}; continue; }
+      throw {code:'upstream_error'};
+    }
+    const d = await r.json();
+    const c = (d.candidates || [])[0];
+    if (!c) { if (d.promptFeedback && d.promptFeedback.blockReason) throw {code:'refused'}; last = {code:'empty_completion'}; continue; }
+    const text = ((c.content && c.content.parts) || []).filter(x => x.text && !x.thought).map(x => x.text).join('');
+    if (!text) { if (/SAFETY|PROHIBITED|BLOCK/.test(c.finishReason || '')) throw {code:'refused'}; last = {code:'empty_completion'}; continue; }
+    geminiOk[t] = model; trackUsage(model, null);
+    return looseJSON(text);
+  }
+  throw last;
+}
+async function keyCall(prompt, opts){
+  if (keyProvider() === 'google') return geminiCall(prompt, opts);
+  return anthropicCall(prompt, opts);
+}
+async function anthropicCall(prompt, {tier, images, signal}){
   const content = [];
   for (const img of (images||[])) content.push({type:'image', source:{type:'base64', media_type:img.type || 'image/jpeg', data: await blobToB64(img)}});
   content.push({type:'text', text: prompt + '\n\nResponda somente com o objeto JSON.'});
@@ -844,7 +890,7 @@ async function keyCall(prompt, {tier, images, signal}){
   let r;
   try {
     r = await fetch('https://api.anthropic.com/v1/messages', {method:'POST', signal, headers, body: JSON.stringify({model, max_tokens:8000, messages:[{role:'user', content}]})});
-  } catch (e) { throw {code: e && e.name === 'AbortError' ? 'cancelled' : 'offline'}; }
+  } catch (e) { throw {code: e && e.name === 'AbortError' ? 'cancelled' : (navigator.onLine === false ? 'offline' : 'network')}; }
   if (!r.ok) {
     let msg = ''; try { msg = ((await r.json()).error || {}).message || ''; } catch {}
     const m = msg.toLowerCase();
@@ -862,7 +908,7 @@ function trackUsage(model, u){
   const day = today(); S.stats.usage = S.stats.usage || {};
   const x = S.stats.usage[day] || (S.stats.usage[day] = {calls:0, usd:0});
   x.calls++;
-  if (u) { const pr = /haiku/.test(model) ? PRICE.haiku : PRICE.sonnet; x.usd += (u.input_tokens||0) / 1e6 * pr[0] + (u.output_tokens||0) / 1e6 * pr[1]; }
+  if (u && /claude/.test(model)) { const pr = /haiku/.test(model) ? PRICE.haiku : PRICE.sonnet; x.usd += (u.input_tokens||0) / 1e6 * pr[0] + (u.output_tokens||0) / 1e6 * pr[1]; }
   persistLocal();
 }
 function usageSum(days){
@@ -880,8 +926,11 @@ const ERRMSG = {
   prompt_too_large:'O texto ficou grande demais. Envie um trecho menor.',
   image_rejected:'Não consegui usar essa foto. Tire outra, mais perto e com boa luz.',
   images_unavailable:'Esta visualização não envia fotos. Abra pelo app Claude atualizado.',
-  no_engine:'Sem professora conectada. Abra o Fluxo pelo Claude ou informe uma chave de API em Ajustes.',
-  bad_key:'A chave de API foi recusada ou expirou. Crie outra no Console e cole em Ajustes.',
+  no_engine:'Sem professora conectada. Abra o Fluxo pelo Claude ou cole uma chave de API em Ajustes (a do Google Gemini é grátis).',
+  bad_key:'A chave foi recusada. Confira se copiou a chave inteira, ou crie outra e cole em Ajustes.',
+  quota:'O limite gratuito do Google acabou por agora. Espere um minuto e tente de novo; se continuar, o limite diário volta amanhã.',
+  region:'O Google não liberou a API gratuita para esta conta ou região. Me avise que eu vejo outra saída.',
+  network:'Não consegui falar com o servidor da professora. Confira a internet e tente de novo; se continuar, me avise.',
   no_credit:'A conta da API está sem créditos. Adicione créditos no Console (Billing) e tente de novo.',
   workspace:'A chave não está ligada a um workspace. Crie a chave escolhendo o Default Workspace, ou informe o ID do workspace em Ajustes.',
   cors:'Esta organização da API não aceita uso direto pelo navegador. Use uma conta pessoal do Console.',
@@ -897,7 +946,7 @@ function errBox(e, retry){
     const rt = b.querySelector('[data-retry]'); if (rt && retry) rt.onclick = retry;
     const pm = b.querySelector('[data-perm]'); if (pm) pm.onclick = async () => { try { const p = await window.claude.use('permissions'); await p.manage(); } catch { toast('Abra o menu Permissões do artefato'); } };
   });
-  return `<div class="errbox stack" id="${id}"><p>${esc(errMsg(e))}</p><div class="row">${retry && e?.code !== 'no_engine' ? `<button class="btn sm" data-retry>${ico('refresh')}Tentar de novo</button>` : ''}${e?.code === 'not_granted' ? `<button class="btn sm" data-perm>Liberar</button>` : ''}${['no_engine','bad_key','workspace','no_credit'].includes(e?.code) ? `<button class="btn sm" data-go="settings">Abrir Ajustes</button>` : ''}</div></div>`;
+  return `<div class="errbox stack" id="${id}"><p>${esc(errMsg(e))}</p><div class="row">${retry && e?.code !== 'no_engine' ? `<button class="btn sm" data-retry>${ico('refresh')}Tentar de novo</button>` : ''}${e?.code === 'not_granted' ? `<button class="btn sm" data-perm>Liberar</button>` : ''}${['no_engine','bad_key','workspace','no_credit','region'].includes(e?.code) ? `<button class="btn sm" data-go="settings">Abrir Ajustes</button>` : ''}</div></div>`;
 }
 
 /* Regras da professora — tiradas do relatório de especificação do Jorge */
@@ -957,7 +1006,7 @@ function paintTabs(){
 function paintEngine(){
   const e = $('#engine'); e.dataset.s = AI.mode;
   e.querySelector('span').textContent = {claude:'On-line', key:'On-line', none:'Sem IA', loading:'Conectando'}[AI.mode];
-  e.title = {claude:'Professora conectada à sua conta do Claude', key:'Professora conectada pela chave de API', none:'Sem professora conectada', loading:'Conectando'}[AI.mode];
+  e.title = {claude:'Professora conectada à sua conta do Claude', key: keyProvider() === 'google' ? 'Professora conectada pelo Google Gemini' : 'Professora conectada pela chave da Anthropic', none:'Sem professora conectada', loading:'Conectando'}[AI.mode];
 }
 function render(){
   const isRoot = ROOT.has(route.v);
@@ -991,14 +1040,23 @@ function bindInstall(){ const b = $('#instBtn'); if (b) b.onclick = async () => 
 function keySetupHTML(short){
   return `<section class="card stack" id="keyCard">
     <p class="eyebrow">${short ? 'Chave de API' : 'Primeiro passo'}</p>
-    ${short ? '' : '<h2>Conectar a professora</h2><p class="muted">Fora do app Claude, a professora usa uma chave da API da Anthropic. Você paga só pelo que usar: cada fala na conversa custa uma fração de centavo.</p>'}
+    ${short ? '' : '<h2>Conectar a professora</h2><p class="muted">Fora do app Claude, a professora precisa de uma chave de API. A do Google Gemini é grátis e não pede cartão.</p>'}
+    ${getKey() ? `<p class="small"><b>Conectada:</b> ${keyProvider() === 'google' ? 'Google Gemini (plano gratuito)' : 'Anthropic Claude'}</p>` : ''}
+    <p class="small"><b>Google Gemini · grátis</b></p>
     <ol class="olist small">
-      <li>Entre no <a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener">Claude Console</a> e adicione créditos em Billing.</li>
-      <li>Em API keys, toque em <b>Create key</b>, escolha o <b>Default Workspace</b> e a expiração <b>Never</b>.</li>
-      <li>Copie a chave (começa com sk-ant-) e cole abaixo. Ela fica só neste aparelho.</li>
+      <li>Abra o <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a> com sua conta Google e aceite os termos.</li>
+      <li>Toque em <b>Create API key</b> (ou copie a chave que já aparece na lista).</li>
+      <li>Cole a chave abaixo. Ela fica só neste aparelho.</li>
     </ol>
-    <label class="f">Chave de API<input type="password" id="kIn" value="${esc(getKey())}" placeholder="sk-ant-…" autocomplete="off"></label>
-    <details><summary class="small muted">Avançado: ID do workspace</summary><label class="f" style="margin-top:8px">Só se a chave não for de um workspace<input type="text" id="wsIn" value="${esc(getWs())}" placeholder="wrkspc_…" autocomplete="off"></label></details>
+    <details><summary class="small muted">Prefiro a chave da Anthropic (paga)</summary><ol class="olist small" style="margin-top:8px">
+      <li>No <a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener">Claude Console</a>, adicione créditos em Billing.</li>
+      <li>Em API keys, toque em <b>Create key</b> e escolha o <b>Default Workspace</b>.</li>
+      <li>Cole abaixo a chave que começa com sk-ant-. O app reconhece sozinho.</li></ol></details>
+    <label class="f">Chave de API<input type="password" id="kIn" value="${esc(getKey())}" placeholder="Cole a chave do Google ou da Anthropic" autocomplete="off"></label>
+    <details><summary class="small muted">Avançado</summary>
+      <label class="f" style="margin-top:8px">Modelo do Google (opcional)<input type="text" id="gmIn" value="${esc(getGModel())}" placeholder="automático: gemini-3.5-flash-lite e gemini-3.8-flash" autocomplete="off"></label>
+      <label class="f" style="margin-top:8px">ID do workspace da Anthropic (opcional)<input type="text" id="wsIn" value="${esc(getWs())}" placeholder="wrkspc_…" autocomplete="off"></label>
+    </details>
     <div class="row"><button class="btn primary" id="kGo">Testar e salvar</button>${getKey() ? '<button class="btn ghost" id="kDel">Remover chave</button>' : ''}</div>
     <div id="kOut"></div>
   </section>`;
@@ -1007,16 +1065,16 @@ function bindKeySetup(){
   const b = $('#kGo'); if (!b) return;
   const del = $('#kDel'); if (del) del.onclick = () => { setKey(''); AI.refresh(); toast('Chave removida deste aparelho'); render(); };
   b.onclick = async () => {
-    const k = $('#kIn').value.trim(); setWs($('#wsIn').value.trim());
-    if (!/^sk-ant-/.test(k)) { $('#kOut').innerHTML = `<p class="errbox">A chave precisa começar com sk-ant-.</p>`; return; }
+    const k = $('#kIn').value.trim().replace(/\s+/g, ''); setWs($('#wsIn').value.trim()); setGModel($('#gmIn').value.trim());
+    if (k.length < 20) { $('#kOut').innerHTML = `<p class="errbox">Cole a chave inteira. A do Google costuma começar com AIza; a da Anthropic, com sk-ant-.</p>`; return; }
     setKey(k); AI.refresh(); b.disabled = true;
     $('#kOut').innerHTML = `<div class="loading"><div class="spin"></div><p class="small muted">Testando a chave…</p></div>`;
     try {
       const d = await AI.json('[[TIPO:TESTE]] Responda SOMENTE com o JSON {"ok":true,"hello":"uma saudação curta em inglês para o Jorge"}', {tier:'quick'});
-      $('#kOut').innerHTML = `<div class="feedback good"><b>Professora conectada.</b><span>${esc(d.hello || '')}</span></div>`;
+      $('#kOut').innerHTML = `<div class="feedback good"><b>Professora conectada${keyProvider() === 'google' ? ' pelo Google Gemini' : ' pela Anthropic'}.</b><span>${esc(d.hello || '')}</span></div>`;
       toast('Professora conectada'); setTimeout(render, 1200);
     } catch (e) {
-      if (['bad_key','workspace','cors'].includes(e && e.code)) { setKey(''); AI.refresh(); }
+      if (['bad_key','workspace','cors','region'].includes(e && e.code)) { setKey(''); AI.refresh(); }
       $('#kOut').innerHTML = errBox(e); b.disabled = false;
     }
   };
@@ -1785,8 +1843,8 @@ VIEWS.settings = () => {
   </section>
   <section class="card stack">
     <p class="eyebrow">Professora (IA)</p>
-    <p class="small">${AI.sample ? 'Conectada à sua conta do Claude. Cada resposta usa o seu próprio uso do Claude; não precisa de chave.' : AI.mode === 'key' ? 'Conectada pela sua chave da API, guardada só neste aparelho.' : 'Sem professora conectada.'}</p>
-    <p class="small muted">Uso hoje: ${usageSum(1).calls} respostas${AI.mode === 'key' ? ` (cerca de US$ ${usageSum(1).usd.toFixed(3)})` : ''} · últimos 30 dias: ${usageSum(30).calls}${AI.mode === 'key' ? ` (cerca de US$ ${usageSum(30).usd.toFixed(2)})` : ''}</p>
+    <p class="small">${AI.sample ? 'Conectada à sua conta do Claude. Cada resposta usa o seu próprio uso do Claude; não precisa de chave.' : AI.mode === 'key' ? (keyProvider() === 'google' ? 'Conectada pelo Google Gemini, no plano gratuito. No plano gratuito, o Google pode usar as conversas para melhorar os produtos dele: não envie dados pessoais sensíveis nas fotos.' : 'Conectada pela sua chave da Anthropic, guardada só neste aparelho.') : 'Sem professora conectada.'}</p>
+    <p class="small muted">Uso hoje: ${usageSum(1).calls} respostas${AI.mode === 'key' && keyProvider() === 'anthropic' ? ` (cerca de US$ ${usageSum(1).usd.toFixed(3)})` : ''} · últimos 30 dias: ${usageSum(30).calls}${AI.mode === 'key' && keyProvider() === 'anthropic' ? ` (cerca de US$ ${usageSum(30).usd.toFixed(2)})` : ''}</p>
     <p class="small muted">${Sync.on ? 'Progresso sincronizado com sua conta: aparece igual no celular e no computador.' : 'Progresso guardado neste aparelho. Para levar a outro aparelho, use Copiar backup e Restaurar.'}</p>
     ${installBtn()}
   </section>
