@@ -58,34 +58,82 @@ function answerRow(hint='Fale ou escreva em inglês'){
 }
 function bindAnswer(root, onSubmit){
   const inp = root.querySelector('[data-ans]'), okb = root.querySelector('[data-ok]'), mic = root.querySelector('[data-mic]');
-  let used = false;
-  const submit = () => { const v = inp.value.trim(); if (!v || used) return; used = true; inp.disabled = true; okb.disabled = true; if (mic) mic.disabled = true; onSubmit(v); };
+  let used = false, via = 'typed';
+  inp.addEventListener('input', () => { via = 'typed'; });
+  const submit = () => { const v = inp.value.trim(); if (!v || used) return; used = true; inp.disabled = true; okb.disabled = true; if (mic) mic.disabled = true; onSubmit(v, via); };
   okb.onclick = submit;
   inp.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); submit(); } };
   if (mic) mic.onclick = async () => {
     if (STT.cur) { STT.stop(); return; }
     mic.classList.add('on'); TTS.stop();
-    try { const t = await STT.listen(x => { inp.value = x; }); mic.classList.remove('on'); if (t) { inp.value = t; submit(); } else toast('Não ouvi nada. Toque no microfone e fale.'); }
+    try { const t = await STT.listen(x => { inp.value = x; }); mic.classList.remove('on'); if (t) { inp.value = t; via = 'mic'; submit(); } else toast('Não ouvi nada. Toque no microfone e fale.'); }
     catch { mic.classList.remove('on'); if (STT.blocked) { mic.remove(); root.querySelector('.answer-row').insertAdjacentHTML('afterend', DICTATE_TIP); toast('Microfone bloqueado: use o microfone do teclado'); inp.focus(); } }
   };
-  return {inp, reset(){ used = false; inp.disabled = false; okb.disabled = false; if (mic) mic.disabled = false; inp.value = ''; }};
+  return {inp, reset(){ used = false; via = 'typed'; inp.disabled = false; okb.disabled = false; if (mic) mic.disabled = false; inp.value = ''; }};
+}
+
+/* Explicação do erro: na hora, em português. Primeiro a do próprio app (sem internet);
+   em seguida, se a IA estiver ligada, a da professora (com a regra, uma dica e outro exemplo). */
+const EXPL = new Map();
+function explainBox(slot, o){
+  const far = o.question && scoreSpeech(o.target, o.said).pct < 40;
+  const local = far ? [{k:'qa', msg:'A sua resposta ficou diferente da resposta modelo, o que não quer dizer que esteja errada.' + (AI.on ? ' Veja abaixo o que a professora diz.' : ' Compare com o modelo e repita o modelo em voz alta.')}] : explainLocal(o.target, o.said, o.how);
+  const mode = !AI.on ? 'off' : (o.ai || (S.profile.explain === 'ask' ? 'button' : 'auto'));
+  slot.innerHTML = `<div class="explain stack"><p class="eyebrow">${o.question ? 'Comparando com a resposta modelo' : 'Onde errou e por quê'}</p>
+    ${local.length ? `<ul class="olist small">${local.map(x => `<li>${md(x.msg)}</li>`).join('')}</ul>` : ''}
+    <div data-ai>${mode === 'button' ? `<button class="btn sm" type="button" data-askai>${ico('talk')}Explicar melhor com a professora</button>` : ''}</div></div>`;
+  const aiEl = slot.querySelector('[data-ai]');
+  const run = async () => {
+    const key = [o.target, o.said, o.how, o.question || ''].join('|');
+    aiEl.innerHTML = `<div class="row small muted"><span class="spin" style="width:18px;height:18px;border-width:2px"></span>A professora está explicando…</div>`;
+    try {
+      let d = EXPL.get(key);
+      if (!d) { d = await AI.json(P.explain(o), {tier:'quick'}); if (d && typeof d === 'object') EXPL.set(key, d); }
+      if (!slot.isConnected) return;
+      aiEl.innerHTML = teacherHTML(d || {});
+      if (d && d.ok && o.onOk) o.onOk(d);
+    } catch (e) {
+      if (slot.isConnected) aiEl.innerHTML = `<p class="tiny muted">A professora não respondeu agora. ${esc(errMsg(e).split('.')[0])}. A explicação acima é do próprio app.</p>`;
+    }
+  };
+  if (mode === 'auto') run();
+  else if (mode === 'button') aiEl.querySelector('[data-askai]').onclick = run;
+  return {local, why: local[0] ? local[0].msg : ''};
+}
+function teacherHTML(d){
+  const errs = (Array.isArray(d.erros) ? d.erros : []).filter(e => e && (e.explica || e.certo)).slice(0, 3);
+  return `<div class="tchr stack"><p class="eyebrow" style="color:var(--water)">Explicação da professora</p>
+    ${d.ok ? `<p class="small"><b>A sua frase também está certa.</b>${errs.length ? ' Só um detalhe:' : ''}</p>` : ''}
+    ${errs.map(e => `<div class="stack-s">${e.trecho || e.certo ? `<p class="small">${e.trecho ? `<span class="was">${esc(e.trecho)}</span> → ` : ''}<b>${md(e.certo || '')}</b></p>` : ''}${e.explica ? `<p class="small">${md(e.explica)}</p>` : ''}</div>`).join('')}
+    ${!errs.length && !d.ok ? '<p class="small">Compare com a frase certa acima, palavra por palavra.</p>' : ''}
+    ${d.dica ? `<p class="tip">${md(d.dica)}</p>` : ''}
+    ${d.exemplo && d.exemplo.en ? `<p class="tiny muted">Outro exemplo com a mesma regra:</p>${ph(d.exemplo, {slow:false})}` : ''}</div>`;
+}
+/* Guarda o erro para o resumo da etapa (e, se for de gramática, na lista de erros que se repetem) */
+function noteError(errs, item, said, how, why){
+  if (errs.some(e => e.en === item.en)) return;
+  errs.push({en:item.en, reading:item.reading || '', pt:item.pt || '', said, why});
+  if (said && (how === 'typed' || how === 'order')) logError({wrong:said, right:item.en, reading:item.reading, pt:item.pt, why:plain(why)});
 }
 /* Repita comigo (shadowing): ouvir, falar e nota palavra por palavra */
-function repeatBox(slot, target, onPass){
+function repeatBox(slot, target, onPass, pt=''){
   slot.innerHTML = `<div class="repeat"><p class="small"><b>Repita em voz alta</b> e confira a nota.</p>${answerRow('Fale ou digite a frase')}<div data-out></div></div>`;
   const out = slot.querySelector('[data-out]');
-  const a = bindAnswer(slot, v => {
+  const a = bindAnswer(slot, (v, via) => {
     const r = scoreSpeech(target, v); bump('said'); if (r.pct >= 80) bump('ok');
-    out.innerHTML = `<div class="stack">${scoreHTML(r)}<p class="small ${r.pct >= 80 ? '' : 'muted'}">${r.pct >= 80 ? 'Muito bem. Frase dentro do padrão.' : 'As palavras em vermelho não saíram como deviam. Ouça a lenta e tente de novo.'}</p>${r.pct < 80 ? `<button class="btn sm" data-again>${ico('refresh')}Tentar de novo</button>` : ''}</div>`;
-    const ag = out.querySelector('[data-again]'); if (ag) ag.onclick = () => { out.innerHTML = ''; a.reset(); TTS.speak(target, {slow:true}); };
+    out.innerHTML = `<div class="stack">${scoreHTML(r)}${r.pct >= 80 ? '<p class="small">Muito bem. Frase dentro do padrão.</p>' : `<div data-ex></div><button class="btn sm" type="button" data-again>${ico('refresh')}Ouvir a lenta e tentar de novo</button>`}</div>`;
+    if (r.pct < 80) {
+      explainBox(out.querySelector('[data-ex]'), {target, pt, said:v, how:via, ai:'button'});
+      out.querySelector('[data-again]').onclick = () => { out.innerHTML = ''; a.reset(); TTS.speak(target, {slow:true}); };
+    }
     if (r.pct >= 80 && onPass && !slot.dataset.passed) { slot.dataset.passed = '1'; onPass(); }
   });
 }
-/* Montar a frase com as palavras embaralhadas */
-function orderDrill(el, q, onDone){
+/* Montar a frase com as palavras embaralhadas. Se errar: ordem certa, explicação e nova tentativa. */
+function orderDrill(el, q, onDone, retry=false){
   const words = plain(q.answer).split(/\s+/); const picked = [];
   const pool = shuffle(words.map((w, k) => ({w, k})));
-  el.insertAdjacentHTML('beforeend', `<div class="stack" data-od><p class="eyebrow">Monte a frase em inglês</p>${q.pt ? `<p class="prompt-pt">${md(q.pt)}</p>` : ''}<div class="tiles" data-built></div><div class="tiles" data-pool style="border-style:solid"></div><button class="btn primary" data-chk>Conferir</button></div>`);
+  el.insertAdjacentHTML('beforeend', `<div class="stack" data-od><p class="eyebrow">${retry ? 'Tente de novo, sem olhar' : 'Monte a frase em inglês'}</p>${q.pt ? `<p class="prompt-pt">${md(q.pt)}</p>` : ''}<div class="tiles" data-built></div><div class="tiles" data-pool style="border-style:solid"></div><button class="btn primary" data-chk>Conferir</button></div>`);
   const root = el.querySelector('[data-od]');
   const built = root.querySelector('[data-built]'), poolEl = root.querySelector('[data-pool]');
   const paint = () => {
@@ -98,11 +146,19 @@ function orderDrill(el, q, onDone){
   root.querySelector('[data-chk]').onclick = () => {
     if (!picked.length) return;
     root.querySelector('[data-chk]').remove();
-    const ok = normWords(picked.map(p => p.w).join(' ')).join(' ') === normWords(q.answer).join(' ');
+    const said = picked.map(p => p.w).join(' ');
+    const ok = normWords(said).join(' ') === normWords(q.answer).join(' ');
     $$('button', built).concat($$('button', poolEl)).forEach(b => b.disabled = true);
-    root.insertAdjacentHTML('beforeend', `<div class="feedback ${ok ? 'good' : 'bad'}"><b>${ok ? 'Certo.' : 'Quase. A ordem certa:'}</b>${ph({en:q.answer, reading:q.reading||'', pt:''}, {slow:false})}${q.why ? `<span>${md(q.why)}</span>` : ''}</div><button class="btn primary block" data-nx>Próxima</button>`);
     TTS.speak(q.answer);
-    root.querySelector('[data-nx]').onclick = () => onDone(ok);
+    if (ok) {
+      root.insertAdjacentHTML('beforeend', `<div class="feedback good"><b>${retry ? 'Agora sim!' : 'Certo.'}</b>${ph({en:q.answer, reading:q.reading || '', pt:''}, {slow:false})}${q.why ? `<span>${md(q.why)}</span>` : ''}</div><button class="btn primary block" data-nx>Próxima</button>`);
+      root.querySelector('[data-nx]').onclick = () => onDone(true, said, '');
+      return;
+    }
+    root.insertAdjacentHTML('beforeend', `<div class="feedback bad"><b>Quase. A ordem certa é:</b>${ph({en:q.answer, reading:q.reading || '', pt:''}, {slow:false})}${q.why ? `<span>${md(q.why)}</span>` : ''}</div><div data-ex></div><div class="row"><button class="btn primary" data-re>${ico('refresh')}Tentar de novo</button><button class="btn" data-nx>Próxima</button></div>`);
+    const ex = explainBox(root.querySelector('[data-ex]'), {target:q.answer, pt:q.pt, said, how:'order'});
+    root.querySelector('[data-re]').onclick = () => { root.remove(); orderDrill(el, q, () => onDone(false, said, ex.why), true); };
+    root.querySelector('[data-nx]').onclick = () => onDone(false, said, ex.why);
   };
 }
 /* Exercícios gerados pela IA (lição do livro): escolha, montar frase e tradução */
@@ -133,7 +189,7 @@ function runPractice(host, items, onFinish, finishLabel='Concluir'){
         fin(k === ans, String(q.prompt || '').replace(/_{2,}/, plain((q.options || [])[ans] || '')), '');
       });
     } else if (q.type === 'order') {
-      orderDrill(el, {answer:q.answer, pt:q.pt, why:q.why}, ok => { res[i] = ok; bump('said'); if (ok) bump('ok'); else addCard({en:q.answer, pt:q.pt||''}, 'exercício'); i++; draw(); });
+      orderDrill(el, {answer:q.answer, pt:q.pt, why:q.why}, (ok, said, why) => { res[i] = ok; bump('said'); if (ok) bump('ok'); else logError({wrong:said, right:q.answer, pt:q.pt||'', why:plain(why || q.why || '')}); i++; draw(); });
     } else {
       el.innerHTML = `<p class="eyebrow">${esc(q.ask || 'Traduza')}</p><p class="prompt-pt">${md(q.pt)}</p><input type="text" data-t placeholder="Escreva em inglês" autocomplete="off" autocapitalize="sentences"><button class="btn primary" data-tc>Conferir</button>`;
       const goT = () => {
@@ -141,6 +197,7 @@ function runPractice(host, items, onFinish, finishLabel='Concluir'){
         const best = Math.max(...[q.answer, ...(q.accept||[])].map(a => scoreSpeech(a, v).pct));
         el.querySelector('[data-tc]').remove(); el.querySelector('[data-t]').disabled = true;
         fin(best >= 90, q.answer, q.pt);
+        if (best < 90) { el.insertAdjacentHTML('beforeend', '<div data-ex></div>'); const nx = el.querySelector('[data-nx]'); el.insertBefore(el.querySelector('[data-ex]'), nx); explainBox(el.querySelector('[data-ex]'), {target:q.answer, pt:q.pt, said:v, how:'typed', onOk: () => { res[i] = true; }}); }
       };
       el.querySelector('[data-tc]').onclick = goT; el.querySelector('[data-t]').onkeydown = e => { if (e.key === 'Enter') goT(); };
     }
@@ -173,6 +230,7 @@ const STEP_INFO = {
   dict:{t:'Ditado', s:'Ouça e escreva', icon:'keyboard', why:'O ditado treina separar as palavras na fala corrida, a maior dificuldade de quem começa.'},
   qa:{t:'Pergunta e resposta', s:'Responda em voz alta', icon:'talk', why:'Responder em voz alta a perguntas comuns cria respostas automáticas.'},
   talk:{t:'Conversa', s:'Situação com missões', icon:'talk', why:'Usar o que aprendeu numa conversa. Quando errar, você recebe uma pista e tenta corrigir sozinho.'},
+  fix:{t:'Treinar meus erros', s:'Corrigir o que errou', icon:'refresh', why:'Voltar ao erro logo depois de entender o porquê é o que transforma a correção em aprendizado.'},
   flu:{t:'Fluência 4/3/2', s:'O mesmo assunto, cada vez mais rápido', icon:'clock', why:'Repetir a mesma fala com menos tempo aumenta a velocidade e diminui as pausas.'}
 };
 const SIT_OF_UNIT = {u1:'aula', u2:'aula', u3:'obra', u4:'reuniao', u5:'imigracao', u6:'hotel', u7:'telefone', u8:'', u9:'', u10:'entrevista', u11:'conferencia', u12:'telefone'};
@@ -251,12 +309,58 @@ function sessionSummary(){
 }
 
 const RUN = {};
+/* Fim de etapa: se houve erro, mostra cada um com o porquê e oferece treinar antes de seguir */
+function stepRecap(host, errs, next){
+  const list = errs.filter((e, k, a) => a.findIndex(x => x.en === e.en) === k);
+  if (!list.length) { next(); return; }
+  host.innerHTML = `<section class="card stack"><p class="eyebrow">Erros desta etapa · ${list.length}</p><h3>Antes de seguir, veja onde errou</h3>
+    <div class="list">${list.map(e => `<div class="stack-s">${e.said ? `<p class="small was">${esc(e.said)}</p>` : '<p class="tiny muted">Você não lembrou</p>'}${ph(e, {slow:false})}${e.why ? `<p class="small">${md(e.why)}</p>` : ''}</div>`).join('')}</div>
+    <button class="btn primary block" data-fix>${ico('refresh')}Treinar esses erros agora</button>
+    <button class="btn ghost block" data-skip>Seguir para a próxima etapa</button></section>`;
+  const sk = document.getElementById('sxSkip'); if (sk) sk.hidden = true;
+  host.querySelector('[data-fix]').onclick = () => RUN.fix(host, {items:list}, next);
+  host.querySelector('[data-skip]').onclick = next;
+  window.scrollTo(0, 0);
+}
+RUN.fix = (host, step, finish) => {
+  const items = step.items || []; let i = 0;
+  if (!items.length) { finish({skip:true}); return; }
+  const draw = () => {
+    if (i >= items.length) { finish({n:items.length}); return; }
+    const c = items[i];
+    host.innerHTML = `${progress(i, items.length)}<section class="card drill" data-fx>
+      <p class="eyebrow">Treinando os erros · ${i + 1} de ${items.length}</p>
+      <p class="prompt-pt">${md(c.pt || 'Diga a frase')}</p>
+      ${answerRow()}
+      <button class="btn ghost" data-show>Mostrar a frase</button>
+      <div data-out class="stack"></div></section>`;
+    const el = host.querySelector('[data-fx]'), out = el.querySelector('[data-out]');
+    const next = () => { i++; draw(); window.scrollTo(0, 0); };
+    bindAnswer(el, (v, via) => {
+      const r = scoreSpeech(c.en, v); bump('said');
+      const sh = el.querySelector('[data-show]'); if (sh) sh.remove();
+      if (r.pct >= 85) {
+        bump('ok');
+        out.innerHTML = `<div class="feedback good"><b>Agora sim!</b>${ph(c, {slow:false})}</div><button class="btn primary block" data-nx>Próxima</button>`;
+        TTS.speak(c.en);
+      } else {
+        out.innerHTML = `${scoreHTML(r)}<div data-ex></div><p class="small muted">A frase certa:</p>${ph(c)}<div class="row"><button class="btn primary" data-re>${ico('refresh')}Tentar de novo</button><button class="btn" data-nx>Próxima</button></div>`;
+        explainBox(out.querySelector('[data-ex]'), {target:c.en, pt:c.pt, said:v, how:via, ai:'button'});
+        out.querySelector('[data-re]').onclick = draw;
+        TTS.speak(c.en, {slow:true});
+      }
+      out.querySelector('[data-nx]').onclick = next;
+    });
+    el.querySelector('[data-show]').onclick = e => { e.target.remove(); out.innerHTML = `${ph(c)}<p class="small">Agora diga a frase em voz alta e confira.</p>`; TTS.speak(c.en); };
+  };
+  draw();
+};
 RUN.review = (host, step, finish) => {
   const queue = dueCards(step.n);
   if (!queue.length) { finish({skip:true}); return; }
-  const total = queue.length, again = new Set(); let i = 0, ok = 0;
+  const total = queue.length, again = new Set(), errs = []; let i = 0, ok = 0;
   const draw = () => {
-    if (i >= queue.length) { finish({n:total, ok}); return; }
+    if (i >= queue.length) { stepRecap(host, errs, () => finish({n:total, ok, errs:errs.length})); return; }
     const c = queue[i]; const second = again.has(c.id) && i >= total;
     host.innerHTML = `<p class="small muted num">${Math.min(i + 1, queue.length)} de ${queue.length}</p>${progress(i, queue.length)}
     <section class="card drill" data-rv>
@@ -266,24 +370,45 @@ RUN.review = (host, step, finish) => {
       <button class="btn ghost" data-show>Não lembro: mostrar</button>
       <div data-out class="stack"></div></section>`;
     const el = host.querySelector('[data-rv]');
-    const reveal = said => {
+    const reveal = (said, via) => {
       const sh = el.querySelector('[data-show]'); if (sh) sh.remove();
       const r = said ? scoreSpeech(c.en, said) : null;
       if (r) { bump('said'); if (r.pct >= 85) bump('ok'); }
+      const wrong = !r || r.pct < 85;
       const sug = !r ? 0 : r.pct >= 85 ? 2 : r.pct >= 55 ? 1 : 0;
-      el.querySelector('[data-out]').innerHTML = `${r ? scoreHTML(r) : ''}${ph(c, {size:'l'})}
-        <p class="small muted">Como foi?</p>
+      const out = el.querySelector('[data-out]');
+      out.innerHTML = `${r ? scoreHTML(r) : ''}${r && wrong ? '<div data-ex></div>' : ''}
+        <p class="small muted">${!r ? 'A frase era:' : wrong ? 'A frase certa:' : 'Isso mesmo.'}</p>${ph(c, {size:'l'})}
+        ${wrong ? `<div class="repeat" data-rt><p class="small"><b>Agora diga a frase certa</b> em voz alta (ou escreva). Repetir logo depois de errar ajuda a fixar.</p>${answerRow('Fale ou escreva a frase certa')}<div data-o2></div></div>` : ''}
+        <p class="small muted">${wrong ? 'Como foi a primeira tentativa?' : 'Como foi?'}</p>
         <div class="grade">${[[0, 'Errei', 'volta amanhã'], [1, 'Difícil', 'volta logo'], [2, 'Fácil', 'volta em ' + ivlTxt(c)]].map(([g, t, s]) => `<button class="btn ${g === sug ? 'primary' : ''}" data-g="${g}">${t}<small>${s}</small></button>`).join('')}</div>`;
+      if (r && wrong) {
+        const ex = explainBox(out.querySelector('[data-ex]'), {target:c.en, pt:c.pt, said, how:via, onOk: () => {
+          const k = errs.findIndex(e => e.en === c.en); if (k >= 0) errs.splice(k, 1);
+          $$('[data-g]', out).forEach(b => b.classList.toggle('primary', b.dataset.g === '2'));
+        }});
+        if (!second) noteError(errs, c, said, via, ex.why);
+      } else if (!r && !second) noteError(errs, c, '', 'none', '');
+      if (wrong) {
+        const rt = out.querySelector('[data-rt]'), o2 = rt.querySelector('[data-o2]');
+        const a2 = bindAnswer(rt, (v, via2) => {
+          const r2 = scoreSpeech(c.en, v); bump('said');
+          if (r2.pct >= 85) { bump('ok'); o2.innerHTML = `<p class="small" style="color:var(--ok)"><b>Agora sim!</b> É assim que fica.</p>`; return; }
+          o2.innerHTML = `${scoreHTML(r2)}<div data-ex2></div><button class="btn sm" type="button" data-a2>${ico('refresh')}Tentar outra vez</button>`;
+          explainBox(o2.querySelector('[data-ex2]'), {target:c.en, pt:c.pt, said:v, how:via2, ai:'button'});
+          o2.querySelector('[data-a2]').onclick = () => { o2.innerHTML = ''; a2.reset(); TTS.speak(c.en, {slow:true}); };
+        });
+      }
       TTS.speak(c.en);
-      $$('[data-g]', el).forEach(b => b.onclick = () => {
+      $$('[data-g]', out).forEach(b => b.onclick = () => {
         const g = +b.dataset.g;
         if (!second) { gradeCard(c.id, g); if (g > 0) ok++; }
         if (g === 0 && !again.has(c.id)) { again.add(c.id); queue.push(c); }
-        i++; save(); draw();
+        i++; save(); draw(); window.scrollTo(0, 0);
       });
     };
-    bindAnswer(el, said => reveal(said));
-    el.querySelector('[data-show]').onclick = () => { const a = el.querySelector('.answer-row'); if (a) a.style.display = 'none'; reveal(''); };
+    bindAnswer(el, (said, via) => reveal(said, via));
+    el.querySelector('[data-show]').onclick = () => { const a = el.querySelector('.answer-row'); if (a) a.style.display = 'none'; const d = el.querySelector('.dictate'); if (d) d.remove(); reveal('', 'none'); };
   };
   draw();
 };
@@ -308,16 +433,21 @@ RUN.new = (host, step, finish) => {
       <div data-rep></div>
       <button class="btn primary block" data-next>${i + 1 < items.length ? 'Próxima frase' : 'Testar as frases de hoje'}</button></section>`;
     const el = host.querySelector('[data-nw]');
-    repeatBox(el.querySelector('[data-rep]'), it.en);
+    repeatBox(el.querySelector('[data-rep]'), it.en, null, it.pt);
     el.querySelector('[data-next]').onclick = () => { i++; present(); window.scrollTo(0, 0); };
     TTS.speak(it.en);
   };
-  const order = shuffle(items); let j = 0, ok = 0; const res = [];
+  const order = shuffle(items); let j = 0, ok = 0; const res = [], errs = [];
   const test = () => {
-    if (j >= order.length) { finish({n:items.length, ok}); return; }
+    if (j >= order.length) { stepRecap(host, errs, () => finish({n:items.length, ok, errs:errs.length})); return; }
     const it = order[j];
     host.innerHTML = `${progress(j, order.length, res)}<section class="card stack" data-ts><p class="eyebrow">Teste rápido ${j + 1} de ${order.length}</p></section>`;
-    orderDrill(host.querySelector('[data-ts]'), {answer:it.en, reading:it.reading, pt:it.pt}, good => { res[j] = good; if (good) ok++; else { const c = S.cards[cardId(it.en)]; if (c) c.due = today(); } j++; save(); test(); });
+    orderDrill(host.querySelector('[data-ts]'), {answer:it.en, reading:it.reading, pt:it.pt}, (good, said, why) => {
+      res[j] = good;
+      if (good) ok++;
+      else { noteError(errs, it, said, 'order', why); const c = S.cards[cardId(it.en)]; if (c) c.due = today(); }
+      j++; save(); test(); window.scrollTo(0, 0);
+    });
   };
   present();
 };
@@ -326,26 +456,31 @@ RUN.ear = (host, step, finish) => {
   const snd = step.sound ? SOUNDS.find(s => s.id === step.sound) || weakestSound() : weakestSound();
   const voices = TTS.variety();
   let i = 0, ok = 0; const res = [];
-  const draw = () => {
+  const draw = (fixed) => {
     if (i >= step.n) { save(); finish({n:step.n, ok, sound:snd.id}); return; }
-    const pair = pickOne(snd.pairs), k = Math.random() < .5 ? 0 : 1, v = pickOne(voices);
+    const pair = fixed || pickOne(snd.pairs), k = Math.random() < .5 ? 0 : 1, v = pickOne(voices);
     const play = () => TTS.speak(pair[k], {voice:v, rate:.9});
     host.innerHTML = `${progress(i, step.n, res)}<section class="card stack center" data-ear>
-      <p class="eyebrow">${esc(snd.name)} · ${i + 1} de ${step.n}</p>
+      <p class="eyebrow">${esc(snd.name)} · ${i + 1} de ${step.n}${fixed ? ' · de novo' : ''}</p>
       <p class="small muted">${esc(snd.tip)}</p>
       <button class="btn water lg" data-play>${ico('speaker')}Ouvir</button>
       <p><b>Qual palavra você ouviu?</b></p>
       <div class="pair" style="width:100%"><button data-k="0">${esc(pair[0])}</button><button data-k="1">${esc(pair[1])}</button></div>
-      <div data-out class="stack" style="width:100%"></div></section>`;
+      <div data-out class="stack" style="width:100%;text-align:left"></div></section>`;
     const el = host.querySelector('[data-ear]');
     el.querySelector('[data-play]').onclick = play;
     $$('[data-k]', el).forEach(b => b.onclick = () => {
-      const good = +b.dataset.k === k; res[i] = good; if (good) ok++;
+      const good = +b.dataset.k === k;
+      if (res[i] === undefined) { res[i] = good; if (good) ok++; }
       soundStat(snd.id, good);
       $$('[data-k]', el).forEach(x => { x.disabled = true; if (+x.dataset.k === k) x.classList.add('right'); });
       if (!good) b.classList.add('wrong');
-      el.querySelector('[data-out]').innerHTML = `<div class="feedback ${good ? 'good' : 'bad'}"><b>${good ? 'Isso.' : `Era "${esc(pair[k])}".`}</b><div class="say"><button type="button" data-w="0">${ico('speaker')}${esc(pair[0])}</button><button type="button" data-w="1">${ico('speaker')}${esc(pair[1])}</button></div></div><button class="btn primary block" data-nx>Próximo</button>`;
-      $$('[data-w]', el).forEach(w => w.onclick = () => TTS.speak(pair[+w.dataset.w], {voice:v, rate:.85}));
+      el.querySelector('[data-out]').innerHTML = good
+        ? `<div class="feedback good"><b>Isso, era "${esc(pair[k])}".</b><div class="say"><button type="button" data-w="0">${ico('speaker')}${esc(pair[0])}</button><button type="button" data-w="1">${ico('speaker')}${esc(pair[1])}</button></div></div><button class="btn primary block" data-nx>Próximo</button>`
+        : `<div class="feedback bad"><b>Era "${esc(pair[k])}", e você marcou "${esc(pair[1 - k])}".</b><span><b>Como ouvir a diferença:</b> ${esc(snd.tip)}</span><span>Ouça os dois devagar, um depois do outro, prestando atenção só nesse som:</span><div class="say"><button type="button" data-w="0">${ico('speaker')}${esc(pair[0])}</button><button type="button" data-w="1">${ico('speaker')}${esc(pair[1])}</button><button type="button" data-both>${ico('play')}Os dois</button></div></div><div class="row"><button class="btn primary" data-same>${ico('refresh')}Mais um com este par</button><button class="btn" data-nx>Próximo</button></div>`;
+      $$('[data-w]', el).forEach(w => w.onclick = () => TTS.speak(pair[+w.dataset.w], {voice:v, rate:.8}));
+      const both = el.querySelector('[data-both]'); if (both) both.onclick = async () => { await TTS.speak(pair[0], {voice:v, rate:.75}); await sleep(500); await TTS.speak(pair[1], {voice:v, rate:.75}); };
+      const same = el.querySelector('[data-same]'); if (same) same.onclick = () => draw(pair);
       el.querySelector('[data-nx]').onclick = () => { i++; draw(); };
     });
     setTimeout(play, 250);
@@ -360,12 +495,12 @@ function knownSentences(n){
 }
 RUN.dict = (host, step, finish) => {
   if (!TTS.ok) { finish({skip:true}); return; }
-  const items = knownSentences(step.n); let i = 0, ok = 0; const res = [];
-  const draw = () => {
-    if (i >= items.length) { finish({n:items.length, ok}); return; }
+  const items = knownSentences(step.n); let i = 0, ok = 0; const res = [], errs = [];
+  const draw = (retry=false) => {
+    if (i >= items.length) { stepRecap(host, errs, () => finish({n:items.length, ok, errs:errs.length})); return; }
     const it = items[i];
     host.innerHTML = `${progress(i, items.length, res)}<section class="card stack" data-dc>
-      <p class="eyebrow">Ditado ${i + 1} de ${items.length}</p>
+      <p class="eyebrow">Ditado ${i + 1} de ${items.length}${retry ? ' · de novo' : ''}</p>
       <div class="row"><button class="btn water" data-pl>${ico('speaker')}Ouvir</button><button class="btn" data-sl>${ico('slow')}Lenta</button></div>
       <input type="text" data-in placeholder="Escreva o que ouviu" autocomplete="off" autocapitalize="sentences" spellcheck="false">
       <button class="btn primary" data-ck>Conferir</button><div data-out class="stack"></div></section>`;
@@ -375,13 +510,22 @@ RUN.dict = (host, step, finish) => {
     const ck = () => {
       const v = el.querySelector('[data-in]').value.trim(); if (!v) return;
       el.querySelector('[data-ck]').remove(); el.querySelector('[data-in]').disabled = true;
-      const r = scoreSpeech(it.en, v); const good = r.pct >= 80; res[i] = good; if (good) ok++;
-      el.querySelector('[data-out]').innerHTML = `${scoreHTML(r)}${ph(it, {slow:false})}<button class="btn primary block" data-nx>Próximo</button>`;
-      el.querySelector('[data-nx]').onclick = () => { i++; draw(); };
+      const r = scoreSpeech(it.en, v); const good = r.pct >= 80;
+      if (res[i] === undefined) { res[i] = good; if (good) ok++; }
+      const out = el.querySelector('[data-out]');
+      if (good) {
+        out.innerHTML = `${scoreHTML(r)}${ph(it, {slow:false})}<button class="btn primary block" data-nx>Próximo</button>`;
+      } else {
+        out.innerHTML = `${scoreHTML(r)}<div data-ex></div><p class="small muted">A frase era:</p>${ph(it, {slow:false})}<div class="row"><button class="btn primary" data-re>${ico('refresh')}Ouvir de novo e tentar</button><button class="btn" data-nx>Próximo</button></div>`;
+        const ex = explainBox(out.querySelector('[data-ex]'), {target:it.en, pt:it.pt, said:v, how:'dict', ai: retry ? 'button' : undefined});
+        if (!retry) noteError(errs, it, v, 'dict', ex.why);
+        out.querySelector('[data-re]').onclick = () => draw(true);
+      }
+      out.querySelector('[data-nx]').onclick = () => { i++; draw(); };
     };
     el.querySelector('[data-ck]').onclick = ck;
     el.querySelector('[data-in]').onkeydown = e => { if (e.key === 'Enter') ck(); };
-    setTimeout(() => TTS.speak(it.en), 250);
+    setTimeout(() => TTS.speak(it.en, {slow:retry}), 250);
   };
   draw();
 };
@@ -390,12 +534,12 @@ function qaPool(){
   return QA.filter(q => units.has(q.u));
 }
 RUN.qa = (host, step, finish) => {
-  const items = shuffle(qaPool()).slice(0, step.n); let i = 0;
-  const draw = () => {
-    if (i >= items.length) { finish({n:items.length}); return; }
+  const items = shuffle(qaPool()).slice(0, step.n); let i = 0; const errs = [], res = [];
+  const draw = (retry=false) => {
+    if (i >= items.length) { stepRecap(host, errs, () => finish({n:items.length, errs:errs.length})); return; }
     const q = items[i];
-    host.innerHTML = `${progress(i, items.length)}<section class="card stack" data-qa>
-      <p class="eyebrow">Pergunta ${i + 1} de ${items.length} · responda em voz alta</p>
+    host.innerHTML = `${progress(i, items.length, res)}<section class="card stack" data-qa>
+      <p class="eyebrow">Pergunta ${i + 1} de ${items.length}${retry ? ' · de novo' : ''} · responda em voz alta</p>
       <p class="prompt-pt" style="font-size:1.45rem">${md(q.q)}</p>
       <div class="row">${sayBtns(q.q)}<button class="btn sm ghost" data-tr>Ver tradução</button></div>
       <p class="small muted" data-qpt hidden>${md(q.qpt)}</p>
@@ -403,13 +547,26 @@ RUN.qa = (host, step, finish) => {
       <div data-out class="stack"></div></section>`;
     const el = host.querySelector('[data-qa]');
     el.querySelector('[data-tr]').onclick = e => { el.querySelector('[data-qpt]').hidden = false; e.target.remove(); };
-    bindAnswer(el, v => {
+    bindAnswer(el, (v, via) => {
       bump('said');
-      const r = scoreSpeech(q.a, v);
-      if (r.pct >= 70) bump('ok');
-      el.querySelector('[data-out]').innerHTML = `<p class="small muted">Resposta modelo (a sua pode ser diferente e estar certa):</p>${ph({en:q.a}, {size:'l'})}${r.pct >= 70 ? '<p class="small">Bem próxima do modelo.</p>' : '<p class="small muted">Repita a resposta modelo em voz alta uma vez.</p>'}<button class="btn primary block" data-nx>Próxima</button>`;
+      const r = scoreSpeech(q.a, v), close = r.pct >= 70;
+      if (close) bump('ok');
+      if (res[i] === undefined) res[i] = close;
+      const out = el.querySelector('[data-out]');
+      out.innerHTML = `${close ? '<div class="feedback good"><b>Boa resposta.</b><span>Bem próxima da resposta modelo.</span></div>' : '<div data-ex></div>'}
+        <p class="small muted">Resposta modelo (a sua pode ser diferente e estar certa):</p>${ph({en:q.a}, {size:'l'})}
+        <div class="row">${close ? '' : `<button class="btn primary" data-re>${ico('refresh')}Responder de novo</button>`}<button class="btn ${close ? 'primary block' : ''}" data-nx>Próxima</button></div>`;
       TTS.speak(q.a);
-      el.querySelector('[data-nx]').onclick = () => { i++; draw(); };
+      if (!close) {
+        const item = {en:q.a, reading:'', pt:'Responda: ' + plain(q.q)};
+        const ex = explainBox(out.querySelector('[data-ex]'), {target:q.a, said:v, how:via, question:q.q, ai: retry ? 'button' : undefined, onOk: () => {
+          const k = errs.findIndex(e => e.en === q.a); if (k >= 0) errs.splice(k, 1);
+          res[i] = true;
+        }});
+        if (!retry) noteError(errs, item, v, 'qa', ex.why);
+        out.querySelector('[data-re]').onclick = () => draw(true);
+      }
+      out.querySelector('[data-nx]').onclick = () => { i++; draw(); };
     });
     setTimeout(() => TTS.speak(q.q), 250);
   };
@@ -545,7 +702,7 @@ VIEWS.drill = ({k='review', n=10, sound=''}) => {
   const token = ++Session.token;
   V$(`<div class="sess-head"><span class="code">${ico(info.icon)}</span><div class="grow"><b>${esc(info.t)}</b><span>${esc(info.s)}</span></div></div><p class="why">${esc(info.why)}</p><div id="dbody" class="stack"></div>`);
   onLeave(() => { Session.token++; });
-  const step = k === 'flu' ? {k, rounds:[60, 45, 30]} : {k, n:+n, sound};
+  const step = k === 'flu' ? {k, rounds:[60, 45, 30]} : k === 'fix' ? {k, items:S.errors.slice().sort((a, b) => b.n - a.n).slice(0, +n || 10).map(e => ({en:e.right, reading:e.reading, pt:e.pt || 'Diga a forma certa'}))} : {k, n:+n, sound};
   RUN[k]($('#dbody'), step, res => {
     if (token !== Session.token) return;
     save();

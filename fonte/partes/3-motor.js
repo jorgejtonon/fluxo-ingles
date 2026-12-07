@@ -83,7 +83,7 @@ const KEY = 'fluxo.v2';
 function defaults(){
   return {
     v:2, updatedAt:0,
-    profile:{name:'Jorge', lessonId:'1A', mode:'laminar', pt:'apoio', rate:'normal', voice:'', autoSpeak:true, minutes:20, newPerDay:6, theme:'auto', local:'', onboarded:false},
+    profile:{name:'Jorge', lessonId:'1A', mode:'laminar', pt:'apoio', rate:'normal', voice:'', autoSpeak:true, minutes:20, newPerDay:6, theme:'auto', local:'', explain:'auto', onboarded:false},
     learn:{unit:'u1'},
     cards:{}, errors:[], history:[], lessons:{},
     stats:{days:{}, sounds:{}, usage:{}},
@@ -351,6 +351,161 @@ function scoreSpeech(target, said){
 }
 function scoreHTML(r){
   return `<div class="between"><div class="score">${r.words.map(w => `<span class="${w.s >= .99 ? 'ok' : w.s >= .6 ? 'close' : 'miss'}">${esc(w.t)}</span>`).join('')}</div><div class="pct">${r.pct}<small style="font-size:1rem">%</small></div></div>`;
+}
+
+/* ============================================================
+   Explicar o erro em português (sem IA): compara palavra por palavra
+   e reconhece os erros mais comuns de quem fala português
+   ============================================================ */
+const WD = {
+  be:['am','is','are','was','were','be','been'],
+  subj:['i','you','he','she','it','we','they','there'],
+  prep:['in','on','at','from','of','for','with','by','about','into','until','after','before'],
+  freq:['always','usually','often','sometimes','never','rarely'],
+  time:['today','tomorrow','yesterday','tonight','now','later','soon','morning','week','day','year','month'],
+  adj:['big','small','new','old','good','bad','deep','long','short','high','low','main','next','last','first','civil','technical','safe','ready','late','early','busy','important','great','nice','free','full','wet','dry','clean','open','closed','heavy','cheap','expensive','fast','slow','easy','hard','final','public','local','international','sanitary','concrete','plastic'],
+  wh:['what','where','when','who','how','why','which'],
+  voiced:['the','this','that','they','there','then','those','these','though','them','their','with','other','mother','father','brother','weather']
+};
+const IRREG = {went:'go', had:'have', was:'be', were:'be', did:'do', saw:'see', made:'make', took:'take', came:'come', got:'get', said:'say', bought:'buy', wrote:'write', met:'meet', left:'leave', began:'begin', built:'build', found:'find', gave:'give', knew:'know', thought:'think', told:'tell', spoke:'speak', sent:'send', paid:'pay', spent:'spend', brought:'bring', ate:'eat', drank:'drink', drove:'drive', flew:'fly', slept:'sleep', woke:'wake', felt:'feel', heard:'hear', kept:'keep', lost:'lose', ran:'run', sold:'sell', stood:'stand', understood:'understand', became:'become', chose:'choose', fell:'fall', forgot:'forget', taught:'teach', caught:'catch', broke:'break', dug:'dig', laid:'lay', led:'lead', meant:'mean', rode:'ride', won:'win', sat:'sit', wore:'wear'};
+const HOMO = [['where','were','wear'],['their','there'],['to','two','too'],['for','four'],['right','write'],['hear','here'],['know','no'],['meet','meat'],['week','weak'],['by','buy','bye'],['one','won'],['our','hour'],['see','sea'],['wait','weight'],['whole','hole'],['new','knew'],['road','rode'],['eight','ate'],['plain','plane'],['piece','peace']];
+const PREP_HINT = {
+  at:'"At" é para hora e lugar exato: "at 8 o\'clock", "at the site", "at work".',
+  in:'"In" é para cidade, país, mês, ano e dentro de algo: "in Brazil", "in May", "in the trench".',
+  on:'"On" é para dias e datas: "on Monday", "on May 5th"; e sobre uma superfície: "on the table".',
+  from:'"From" indica origem: "I\'m from Brazil", "from 8 to 5".',
+  for:'"For" indica finalidade ou duração: "for the meeting", "for two years".',
+  with:'"With" é "com": "I work with water systems".',
+  of:'"Of" é "de" no sentido de parte ou posse: "the end of the day".',
+  to:'"To" indica destino: "go to the site", "send it to me".',
+  about:'"About" é "sobre": "talk about the project".',
+  by:'"By" é "por/até": "by Friday" (até sexta).'
+};
+function alignOps(T, U){
+  const n = T.length, m = U.length;
+  const D = Array.from({length:n+1}, (_, i) => { const r = new Float64Array(m+1); r[0] = i; return r; });
+  for (let j = 0; j <= m; j++) D[0][j] = j;
+  const cost = (a, b) => a === b ? 0 : (sim(a, b) >= .5 ? .6 + (1 - sim(a, b)) * .4 : 1.4);
+  for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) D[i][j] = Math.min(D[i-1][j] + 1, D[i][j-1] + 1, D[i-1][j-1] + cost(T[i-1], U[j-1]));
+  const ops = []; let i = n, j = m;
+  while (i > 0 || j > 0) {
+    if (i > 0 && j > 0 && Math.abs(D[i][j] - (D[i-1][j-1] + cost(T[i-1], U[j-1]))) < 1e-9) { ops.push({op: T[i-1] === U[j-1] ? 'ok' : 'sub', t:T[i-1], u:U[j-1], ti:i-1}); i--; j--; }
+    else if (i > 0 && Math.abs(D[i][j] - (D[i-1][j] + 1)) < 1e-9) { ops.push({op:'del', t:T[i-1], ti:i-1}); i--; }
+    else { ops.push({op:'ins', u:U[j-1], ti:i}); j--; }
+  }
+  return ops.reverse();
+}
+function soundPair(t, u){
+  const S1 = id => SOUNDS.find(s => s.id === id);
+  if (/^th/.test(t) && /^[tfsd]/.test(u) && !/^th/.test(u)) return S1(WD.voiced.includes(t) ? 'dh' : 'th');
+  if (/th/.test(t) && !/th/.test(u) && sim(t.replace('th', 'f'), u) >= .6) return S1('th');
+  if (/^r/.test(t) && /^h/.test(u) && sim(t.slice(1), u.slice(1)) >= .6) return S1('r');
+  const pr = SOUNDS.find(s => s.pairs.some(([a, b]) => (a === t && b === u) || (a === u && b === t)));
+  if (pr) return pr;
+  if (t.length > 2 && u.length > 2 && t.slice(0, -1) === u.slice(0, -1) && /[mn]$/.test(t) && /[mn]$/.test(u)) return S1('mn');
+  if (/(ee|ea)/.test(t) && sim(t.replace(/ee|ea/, 'i'), u) >= .75) return S1('i');
+  return null;
+}
+function explainLocal(target, said, how='typed'){
+  const T = normWords(target), U = normWords(said);
+  if (!U.length || !T.length) return [];
+  const out = [];
+  const add = (k, msg) => { if (!out.some(o => o.k === k)) out.push({k, msg}); };
+  const sU = ' ' + U.join(' ') + ' ', sT = ' ' + T.join(' ') + ' ';
+  const isQ = /\?\s*$/.test(plain(target));
+  const sc = scoreSpeech(target, said).pct;
+  // erros clássicos de brasileiro, olhando a frase inteira
+  if (/ have [a-z0-9]+ years? /.test(sU) && / years? old /.test(sT)) add('age', 'Idade em inglês usa o verbo **be**: "I\'m 45 years old" (eu **estou com** 45 anos). "I have 45 years" é tradução literal do português.');
+  if (/ (am|is|are) agree /.test(sU)) add('agree', '"Agree" já é verbo: diga "I agree" (eu concordo), sem "am".');
+  if (/ people is /.test(sU)) add('people', '"People" é plural em inglês: "people **are**".');
+  if (/ (informations|advices|equipments|furnitures|knowledges) /.test(sU)) add('unc', 'Information, advice, equipment e knowledge não têm plural em inglês: nunca com -s.');
+  if (/ explain me /.test(sU)) add('explain', 'Diga "explain it **to** me" ou "can you explain this?". "Explain me" não existe.');
+  if (/ depends? of /.test(sU)) add('depend', 'Em inglês é "depend **on**", não "depend of".');
+  if (/ married with /.test(sU)) add('married', 'Em inglês é "married **to**" (casado com).');
+  if (/ more (big|small|cheap|fast|long|short|deep|high|low|old|new|good|bad|easy|hard) /.test(sU)) add('comp', 'Adjetivo curto compara com **-er**: "bigger", "cheaper", "deeper" (não "more big"). "Good" vira "better"; "bad" vira "worse".');
+  if (sc < 35 && !out.length) {
+    add('far', how === 'mic' ? 'O microfone entendeu uma frase bem diferente. Ouça a versão lenta, repita em blocos curtos (os botões de cada pedaço) e fale de novo, mais devagar e mais perto do celular.'
+      : 'A frase ficou bem diferente da certa. Leia a frase certa, ouça na lenta e escreva de novo, pedaço por pedaço.');
+    return out;
+  }
+  // mesmas palavras em outra ordem
+  const bag = a => a.slice().sort().join(' ');
+  if (bag(T) === bag(U) && T.join(' ') !== U.join(' ')) { add('order', orderMsg(T, U, isQ)); return out; }
+  const ops = alignOps(T, U);
+  const has = k => out.some(x => x.k === k);
+  ops.forEach((o, k) => {
+    if (has('age') && (o.u === 'have' || o.t === 'old' || WD.be.includes(o.t))) return;
+    if (has('agree') && o.op === 'ins' && WD.be.includes(o.u)) return;
+    if (o.op === 'sub') subMsg(o, T, how, add);
+    else if (o.op === 'del') delMsg(o.t, T, add, isQ);
+    else if (o.op === 'ins') insMsg(o.u, ops[k + 1], add);
+  });
+  const diffs = ops.filter(o => o.op !== 'ok').length;
+  if (out.length > 3) return out.slice(0, 3).concat([{k:'more', msg:`E mais ${out.length - 3} diferença(s): compare palavra por palavra com a frase certa.`}]);
+  if (!out.length && diffs) add('cmp', 'Compare com a frase certa: as palavras em vermelho e amarelo mostram onde mudou.');
+  return out;
+}
+function subMsg(o, T, how, add){
+  const {t, u} = o; const prev = T[o.ti - 1] || '';
+  if (WD.be.includes(t) && WD.be.includes(u)) { add('be-form', `Aqui é **${t}**, não "${u}". Com I → **am**; com he/she/it → **is**; com you/we/they → **are**.${['was','were'].includes(t) ? ' No passado: I/he/she/it → **was**; you/we/they → **were**.' : ''}`); return; }
+  if ((t === 'an' && u === 'a') || (t === 'a' && u === 'an')) { add('a-an', 'Antes de **som de vogal** use **an** (an engineer, an hour); antes de som de consoante, **a** (a pipe, a university).'); return; }
+  if (PREP_HINT[t] && (PREP_HINT[u] || WD.prep.includes(u))) { add('prep-' + t, `Aqui é "**${t}**", não "${u}". ${PREP_HINT[t]}`); return; }
+  if (u + 's' === t || u + 'es' === t) { add('s', /^(he|she|it)$/.test(prev) || /s$/.test(t) && !WD.subj.includes(prev) ? `"${t}" leva **-s**. No presente, com **he/she/it** (ou um nome no singular, como "the pump"), o verbo ganha -s: "it work**s**", "she need**s**". Se for substantivo, é o plural.` : `"${t}" leva **-s** no fim (plural).`); return; }
+  if (t + 's' === u || t + 'es' === u) { add('s-extra', `Sem -s aqui: "${t}". O -s no verbo só vai com he/she/it; com I/you/we/they, não ("I work", "we need").`); return; }
+  if (/ed$/.test(t) && [t.slice(0, -2), t.slice(0, -1), t.replace(/ied$/, 'y')].includes(u)) { add('ed', `Isso já aconteceu, então o verbo vai para o passado: "**${t}**" (com -ed). Na fala, o -ed quase não tem vogal: não diga "${t.slice(0, -2)}-i-di".`); return; }
+  if (IRREG[t] && (IRREG[t] === u || u === IRREG[t] + 'ed' || u === IRREG[t] + 'd')) { add('irr-' + t, `O passado de "${IRREG[t]}" é "**${t}**" (verbo irregular, não leva -ed). Vale decorar: ${IRREG[t]} → ${t}.`); return; }
+  if (['make','made','makes'].includes(t) && ['do','did','does'].includes(u) || ['do','did','does'].includes(t) && ['make','made','makes'].includes(u)) { add('make-do', '"Make" é fabricar, criar, produzir (make a plan, make a decision); "do" é fazer tarefa ou atividade (do the work, do a test).'); return; }
+  if (['say','said','says'].includes(t) && ['tell','told','tells'].includes(u) || ['tell','told','tells'].includes(t) && ['say','said','says'].includes(u)) { add('say-tell', '"Tell" pede a pessoa logo depois (tell **me**, tell **the client**); "say" não (say hello, say that…).'); return; }
+  if (HOMO.some(g => g.includes(t) && g.includes(u))) { add('homo-' + t, `"${u}" e "${t}" têm o **mesmo som**. Pelo sentido, aqui é "**${t}**".`); return; }
+  const pr = soundPair(t, u);
+  if (pr) { add('snd-' + pr.id, `${how === 'mic' ? `"${t}" saiu como "${u}"` : `Você escreveu "${u}" no lugar de "${t}"`}. ${pr.tip}`); return; }
+  if (how === 'mic' && sim(t, u) >= .45) { add('pron-' + t, `A palavra "**${t}**" saiu como "${u}". Ouça na lenta e repita só ela, devagar, três vezes.${/[bcdfgkpt]$/.test(t) ? ` Termine no som de consoante: "${t}", sem pôr "i" no final.` : ''}`); return; }
+  if (sim(t, u) >= .6) { add('spell-' + t, `Quase: "${u}" → "**${t}**" (atenção à escrita).`); return; }
+  add('word-' + t, `Você usou "${u}" onde vai "**${t}**".`);
+}
+function delMsg(t, T, add, isQ){
+  if (WD.be.includes(t)) return add('be', `Faltou o verbo **be** ("${t}"). Em português às vezes ele some ("eu, engenheiro"), mas em inglês é obrigatório: "I **am** an engineer", "The pipe **is** ready".`);
+  if (t === 'it' || t === 'there') return add('subj-' + t, `Faltou "**${t}**". Em inglês a frase precisa de sujeito mesmo quando o português não tem: "**It** is raining" (está chovendo), "**There** is a problem" (tem um problema).`);
+  if (WD.subj.includes(t)) return add('subj', `Faltou o sujeito "**${t}**". Em inglês o sujeito é obrigatório: "**I** work", nunca só "work".`);
+  if (['do','does','did'].includes(t)) return add('aux', isQ ? `Faltou o auxiliar "**${t}**". Pergunta com verbo comum precisa dele antes do sujeito: "Where **do** you work?", "**Did** you finish?".` : `Faltou o auxiliar "**${t}**". A negativa com verbo comum usa do/does/did + not: "I **don't** know", "It **doesn't** work".`);
+  if (t === 'not') return add('neg', 'Faltou o "**not**" (não). Sem ele, a frase fica afirmativa.');
+  if (t === 'a' || t === 'an') return add('art-a', `Faltou o artigo "**${t}**". Profissão e coisa contável no singular pedem a/an: "I'm **an** engineer", "We need **a** pump".`);
+  if (t === 'the') return add('art-the', 'Faltou "**the**" (o, a, os, as). Use quando a coisa é específica, já conhecida: "**the** report", "**the** meeting".');
+  if (t === 'to') return add('to', 'Faltou "**to**". Depois de want, need, have, like e go, o verbo vem com to: "I need **to** check", "I want **to** learn"; e "go **to** the site".');
+  if (PREP_HINT[t]) return add('prep-' + t, `Faltou a preposição "**${t}**". ${PREP_HINT[t]}`);
+  if (t === 'will') return add('will', 'Faltou "**will**", que marca o futuro: "I **will** call you".');
+  if (['can','could','would','should'].includes(t)) return add('modal', `Faltou "**${t}**" antes do verbo.`);
+  if (t === 'old' && T.includes('years')) return add('age', 'Idade em inglês: "I\'m 45 years **old**", com o verbo be e "old" no fim.');
+  add('miss-' + t, `Faltou a palavra "**${t}**".`);
+}
+function insMsg(u, next, add){
+  const nt = next && next.t;
+  if (WD.be.includes(u)) return add('be-extra', `Sobrou "${u}". ${nt && /^(agree|like|need|want|work|live|know|think|have|go|start|finish)$/.test(nt) ? `"${nt}" já é verbo: não use am/is/are junto ("I ${nt}").` : 'Aqui não precisa do verbo be.'}`);
+  if (u === 'the') return add('the-extra', 'Aqui não vai "the". Falando de algo em geral (life, people, water, work), o inglês não usa artigo: "Water is important".');
+  if (u === 'to') return add('to-extra', 'Sobrou "to". Depois de can, could, should, must e will, o verbo vem sem to: "I can help", "We should check".');
+  if (['do','does','did'].includes(u)) return add('aux-extra', `Sobrou "${u}". Com o verbo be a pergunta não usa do: "Are you ready?", não "Do you are ready?".`);
+  if (u === 'of' || u === 'for') return add('prep-extra-' + u, `Sobrou "${u}" (tradução literal do português). Compare com a frase certa.`);
+  add('extra-' + u, `Sobrou a palavra "${u}", que não vai nessa frase.`);
+}
+function orderMsg(T, U, isQ){
+  if (isQ && WD.wh.includes(T[0])) {
+    const vi = T.findIndex((w, k) => k > 0 && (WD.be.includes(w) || ['do','does','did','can','will'].includes(w)));
+    if (vi > 0 && U.indexOf(T[vi]) > U.indexOf(T[vi + 1])) return `Em pergunta, a ordem é: palavra de pergunta + **${T[vi]}** + sujeito. Fica "${T.slice(0, vi + 2).join(' ')}…", como em "Where **are you** from?" e "What **do you** do?".`;
+  }
+  if (isQ && (WD.be.includes(T[0]) || ['do','does','did','can','will','could'].includes(T[0])) && U[0] !== T[0]) return `Pergunta de sim/não começa com o verbo: "**${T[0]}** ${T[1]}…", como em "**Are** you ready?", "**Do** you work here?".`;
+  for (let k = 0; k < T.length - 1; k++) {
+    const a = T[k], b = T[k + 1];
+    const ua = U.indexOf(a), ub = U.indexOf(b);
+    if (ua > ub && ub >= 0) {
+      if (WD.freq.includes(a) || WD.freq.includes(b)) return `Palavras como always, usually, often e never ficam **antes do verbo** ("I **usually** start at 7") e **depois** de am/is/are ("I'm **always** busy").`;
+      if (WD.adj.includes(a)) return `Em inglês o adjetivo vem **antes** do substantivo: "**${a} ${b}**" (ao contrário do português).`;
+      if (WD.subj.includes(a) && !isQ) return `Em frase afirmativa a ordem é **sujeito + verbo + complemento**: comece com "${a} ${b}…".`;
+      break;
+    }
+  }
+  const last = T[T.length - 1];
+  if (WD.time.includes(last) && U[U.length - 1] !== last) return `Expressões de tempo (today, tomorrow, every day) costumam ficar **no fim** da frase em inglês.`;
+  return `As palavras estão certas, mas a ordem não. Em inglês a ordem é fixa: **sujeito + verbo + complemento**. Fica: "${T.join(' ')}".`;
 }
 
 /* ============================================================
@@ -769,6 +924,19 @@ Responda SOMENTE com JSON:
    {"type":"order","ask":"Monte a frase","answer":"frase correta em inglês (até 9 palavras)","pt":"tradução","why":"(pt)"},
    {"type":"translate","ask":"Traduza","pt":"frase em português","answer":"frase em inglês","accept":["outras respostas aceitas"],"why":"(pt)"}]}
 Use 2 de cada tipo. Seja breve.`;
+  },
+  explain({target, pt, said, how, question}){
+    const h = how === 'mic' ? 'FALOU (o texto é a transcrição automática do microfone, que pode trocar palavras de som parecido)' : how === 'order' ? 'montou com as palavras embaralhadas' : how === 'dict' ? 'escreveu o que ouviu num ditado' : 'escreveu';
+    return `[[TIPO:EXPLICA]]
+${BASE}
+${question ? `Pergunta feita ao Jorge: "${plain(question)}". Uma resposta modelo: "${plain(target)}". A resposta dele pode ser diferente do modelo e mesmo assim estar certa.` : `Frase certa: "${plain(target)}"${pt ? ` (tradução: ${plain(pt)})` : ''}.`}
+O Jorge ${h}: """${said}"""
+Explique em português do Brasil, como professora paciente e direta, O QUE ele errou e POR QUÊ, com a regra em palavras simples e um exemplo curto. Não use termos técnicos sem explicar.${how === 'mic' ? ' Se o erro parecer de pronúncia (palavra de som parecido), diga qual som treinar e como posicionar a boca e a língua.' : ''}${how === 'dict' ? ' Se ele confundiu palavras de som parecido ou palavras pequenas faladas fracas (to, a, of, and), explique isso.' : ''}
+Responda SOMENTE com JSON:
+{"ok": true ou false (true se o que ele disse também está correto e natural${question ? ' como resposta à pergunta' : ''}),
+ "erros":[até 3 itens {"trecho":"o que ele disse","certo":"como fica certo, com ** **","explica":"por quê, em 1 ou 2 frases simples em português"}],
+ "dica":"um jeito curto de lembrar a regra (pt) ou string vazia",
+ "exemplo":${PHRASE_SHAPE}}`;
   },
   photo(data){
     return `[[TIPO:FOTO]]

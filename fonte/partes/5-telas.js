@@ -68,7 +68,7 @@ function tMsg(d, i){
     fix = `<div class="fix"><p class="eyebrow" style="color:var(--warn)">${showRight ? 'Forma certa' : 'Quase: tente corrigir'}</p>
       ${fx.wrong ? `<p class="was">${esc(fx.wrong)}</p>` : ''}
       ${!showRight ? `<p><b>Pista:</b> ${md(fx.hint)}</p><div class="row"><button class="btn sm water" data-try="${i}">${ico('mic')}Tentar de novo</button><button class="btn sm ghost" data-reveal="${i}">Ver a forma certa</button></div>`
-        : `${ph({en:fx.right, reading:fx.reading, pt:fx.pt})}${fx.why ? `<p class="why">${md(fx.why)}</p>` : ''}<div><button class="btn sm water" data-rep="${i}">${ico('mic')}Repetir comigo</button></div><div class="rep-slot"></div>`}
+        : `${ph({en:fx.right, reading:fx.reading, pt:fx.pt})}${fx.why ? `<p class="why"><b>Por quê:</b> ${md(fx.why)}</p>` : ''}<div><button class="btn sm water" data-rep="${i}">${ico('mic')}Repetir comigo</button></div><div class="rep-slot"></div>`}
     </div>`;
   }
   return `<div class="msg t">${fix}${ph({en:d.reply, reading:d.reading, pt:d.pt}, {hidePt})}${hidePt ? `<div><button class="btn sm ghost" data-showpt>Ver tradução</button></div>` : ''}${d.tip ? `<p class="tip">${md(d.tip)}</p>` : ''}</div>`;
@@ -233,6 +233,7 @@ VIEWS.train = () => {
   V$(`<div><p class="eyebrow">Treinos</p><h1>Treinar uma parte</h1><p class="muted">O treino de hoje já junta tudo. Aqui você repete só o que quiser.</p></div>
   <section class="stack"><p class="eyebrow">Sem internet e sem IA</p><div class="quick">
     ${T('drill', {k:'review', n:20}, 'cards', 'Revisão ativa', due ? `${due} para hoje` : 'Nada vence hoje')}
+    ${S.errors.length ? T('drill', {k:'fix', n:10}, 'refresh', 'Treinar meus erros', `${S.errors.length} erros guardados, com explicação`) : ''}
     ${T('units', null, 'list', 'Frases por unidade', '12 unidades do dia a dia e da obra')}
     ${T('drill', {k:'ear', n:12}, 'ear', 'Ouvido', 'Pares de sons difíceis')}
     ${T('drill', {k:'dict', n:6}, 'keyboard', 'Ditado', 'Ouça e escreva')}
@@ -514,7 +515,7 @@ VIEWS.prog = () => {
     <p class="small muted">Meta sugerida: ${S.profile.minutes || 20} min por dia, todos os dias.</p></section>
   <section class="card stack"><p class="eyebrow">Unidades de frases</p>${CORE.map(u => { const p = unitProgress(u.id); return `<div class="stack-s"><div class="between small"><span>${esc(u.title)}</span><span class="num muted">${p.k}/${p.n}</span></div><div class="meter"><i style="width:${p.pct}%"></i></div></div>`; }).join('')}</section>
   <section class="card stack"><p class="eyebrow">Ouvido (últimas 20 tentativas)</p>${SOUNDS.map(s => { const r = (S.stats.sounds[s.id] || {}).recent || []; const p = r.length ? Math.round(r.reduce((a, b) => a + b, 0) / r.length * 100) : null; return `<div class="kv"><span>${esc(s.name)}</span><b>${p == null ? '—' : p + '%'}</b></div>`; }).join('')}</section>
-  <section class="card stack"><p class="eyebrow">Erros que mais se repetem</p>${errs.length ? errs.map(e => `<div class="stack-s">${e.wrong ? `<p class="small muted" style="text-decoration:line-through">${esc(e.wrong)}</p>` : ''}${ph({en:e.right, reading:e.reading, pt:e.pt}, {slow:false})}<p class="tiny muted">${e.n}× · ${esc(e.why || '')}</p></div>`).join('') : '<p class="small muted">Ainda sem erros registrados. Eles aparecem quando você conversa com a professora.</p>'}</section>
+  <section class="card stack"><p class="eyebrow">Erros que mais se repetem</p>${errs.length ? errs.map(e => `<div class="stack-s">${e.wrong ? `<p class="small muted" style="text-decoration:line-through">${esc(e.wrong)}</p>` : ''}${ph({en:e.right, reading:e.reading, pt:e.pt}, {slow:false})}<p class="tiny muted">${e.n}× · ${md(e.why || '')}</p></div>`).join('') : '<p class="small muted">Ainda sem erros registrados. Eles aparecem quando você erra um exercício ou conversa com a professora.</p>'}${errs.length ? `<button class="btn primary" data-go="drill" data-p='{"k":"fix","n":10}'>${ico('refresh')}Treinar esses erros</button>` : ''}</section>
   <section class="card stack"><p class="eyebrow">Histórico</p>${S.history.length ? `<div class="list">${S.history.slice(0, 25).map(h => `<div class="stack-s"><div class="between"><b class="small">${esc(h.title)}</b><span class="tiny muted">${fmtDate(h.d)}</span></div>${h.detail ? `<span class="tiny muted">${esc(h.detail)}</span>` : ''}</div>`).join('')}</div>` : '<p class="small muted">Vazio por enquanto.</p>'}</section>
   <div class="row"><button class="btn" data-go="diag">${ico('target')}Diagnóstico do app</button><button class="btn" data-go="settings">${ico('gear')}Ajustes</button></div>`);
 };
@@ -695,7 +696,8 @@ VIEWS.settings = () => {
     <div class="between"><span class="small">Velocidade</span>${seg('sRate', [['normal', 'Normal'], ['slow', 'Mais lenta']], S.profile.rate)}</div>
     <button class="btn sm" data-say="${enc("Hi Jorge! Let's practice English today.")}">${ico('speaker')}Testar voz</button>
   </section>
-  <section class="card stack"><p class="eyebrow">Professora</p>${modePicker()}${seg('sPt', [['apoio', 'Com tradução'], ['imersao', 'Só inglês']], S.profile.pt)}</section>
+  <section class="card stack"><p class="eyebrow">Professora</p>${modePicker()}${seg('sPt', [['apoio', 'Com tradução'], ['imersao', 'Só inglês']], S.profile.pt)}
+    <div class="stack-s"><span class="small">Quando eu errar um exercício, a professora explica:</span>${seg('sExp', [['auto', 'Sempre, na hora'], ['ask', 'Só quando eu pedir']], S.profile.explain || 'auto')}<span class="tiny muted">A explicação do próprio app (sem internet) aparece sempre.</span></div></section>
   <section class="card stack"><p class="eyebrow">Aparência</p>${seg('sTheme', [['auto', 'Automática'], ['light', 'Clara'], ['dark', 'Escura']], S.profile.theme)}${installBtn()}</section>
   <section class="card stack"><p class="eyebrow">Backup do progresso</p>
     <p class="small muted">O progresso fica neste aparelho. Para levar ao outro (celular ↔ computador), baixe aqui e restaure lá.</p>
@@ -713,6 +715,7 @@ VIEWS.settings = () => {
   const sv = $('#sVoice'); if (sv) sv.onchange = e => { S.profile.voice = e.target.value; save(); TTS.speak("Hi Jorge! Let's practice English today."); };
   bindSeg('#sRate', v => { S.profile.rate = v; save(); });
   bindModePicker(); bindSeg('#sPt', v => { S.profile.pt = v; save(); });
+  bindSeg('#sExp', v => { S.profile.explain = v; save(); });
   bindSeg('#sTheme', v => { S.profile.theme = v; save(); applyTheme(); });
   bindInstall();
   const backup = () => JSON.stringify({app:'fluxo-ingles', at:new Date().toISOString(), state:S});
