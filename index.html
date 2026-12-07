@@ -357,7 +357,7 @@ pre.clean{white-space:pre-wrap;font-family:var(--f-body);background:var(--sheet-
 
 <script>
 "use strict";
-window.FLUXO_VERSION = "2d18103b";
+window.FLUXO_VERSION = "29de927c";
 /* ============================================================
    Ícones
    ============================================================ */
@@ -736,7 +736,10 @@ async function copyText(text, el){
     toast('Texto selecionado: toque em Copiar');
   }
 }
-function downloadText(name, text, type='text/plain'){
+async function downloadText(name, text, type='text/plain'){
+  if (window.claude && window.claude.use) {
+    try { const d = await window.claude.use('downloads'); if (d) { await d.save({filename:name, data:text}); return; } } catch (e) { toast('Download não concluído'); return; }
+  }
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([text], {type}));
   a.download = name; document.body.appendChild(a); a.click();
@@ -2759,10 +2762,10 @@ VIEWS.settings = () => {
   const vs = TTS.voices;
   V$(`<div><p class="eyebrow">Ajustes</p><h1>Do seu jeito</h1></div>
   ${keyCardHTML()}
-  <section class="card stack"><p class="eyebrow">IA neste computador (opcional)</p>
+  ${window.claude && window.claude.use ? '' : `<section class="card stack"><p class="eyebrow">IA neste computador (opcional)</p>
     <p class="small muted">Entra quando a principal falhar ou estiver sem limite. Só funciona no computador, não no celular.</p>
     ${S.profile.local ? `<div class="okbox between"><span>Ligada: ${esc(ENG_NAME[S.profile.local])}${S.profile.local === 'ollama' && Olla.model ? ' · ' + esc(Olla.model) : ''}</span><button class="btn sm" id="lcOff">Desligar</button></div>` : ''}
-    <button class="btn" id="lcFind">${ico('search')}Procurar IA neste computador</button><div id="lcOut"></div></section>
+    <button class="btn" id="lcFind">${ico('search')}Procurar IA neste computador</button><div id="lcOut"></div></section>`}
   <section class="card stack"><p class="eyebrow">Treino do dia</p>
     <div class="between"><span class="small">Tempo</span>${seg('sMin', [[10, '10'], [20, '20'], [30, '30 min']], S.profile.minutes)}</div>
     <div class="between"><span class="small">Frases novas por dia</span>${seg('sNew', [[3, '3'], [6, '6'], [8, '8']], S.profile.newPerDay)}</div>
@@ -2783,7 +2786,7 @@ VIEWS.settings = () => {
   </section>
   <section class="stack"><button class="btn ghost" id="bReset">Apagar todo o progresso</button><p class="tiny muted center">Fluxo Inglês v2 · ${esc(String(window.FLUXO_VERSION || 'dev'))}</p></section>`);
   bindKeyCard();
-  $('#lcFind').onclick = () => detectLocal($('#lcOut'));
+  if ($('#lcFind')) $('#lcFind').onclick = () => detectLocal($('#lcOut'));
   const off = $('#lcOff'); if (off) off.onclick = () => { S.profile.local = ''; save(); AI.paint(); render(); };
   bindSeg('#sMin', v => { S.profile.minutes = +v; save(); });
   bindSeg('#sNew', v => { S.profile.newPerDay = +v; save(); });
@@ -2836,7 +2839,7 @@ Sync.init();
 </script>
 <script>
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-  addEventListener('load', () => navigator.serviceWorker.register('sw.js?v=60c8ef6c').catch(() => {}));
+  addEventListener('load', () => navigator.serviceWorker.register('sw.js?v=e728f64d').catch(() => {}));
 }
 </script>
 </body>

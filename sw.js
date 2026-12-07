@@ -1,5 +1,5 @@
 // Fluxo: o treino do dia funciona sem internet. A professora (IA) precisa de internet ou da IA do computador.
-const V = 'fluxo-60c8ef6c', FONTS = 'fluxo-fonts';
+const V = 'fluxo-e728f64d', FONTS = 'fluxo-fonts';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(V).then(c => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener('activate', e => {

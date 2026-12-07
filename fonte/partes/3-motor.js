@@ -45,7 +45,10 @@ async function copyText(text, el){
     toast('Texto selecionado: toque em Copiar');
   }
 }
-function downloadText(name, text, type='text/plain'){
+async function downloadText(name, text, type='text/plain'){
+  if (window.claude && window.claude.use) {
+    try { const d = await window.claude.use('downloads'); if (d) { await d.save({filename:name, data:text}); return; } } catch (e) { toast('Download não concluído'); return; }
+  }
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([text], {type}));
   a.download = name; document.body.appendChild(a); a.click();
